@@ -1,0 +1,155 @@
+name: rebuild release documentation
+
+# Manually rebuild the documentation of an existing release tag and deploy it
+# to its own vX.Y.Z/ folder on gh-pages, next to latest/. This is for
+# releases that do not yet have their documentation kept on gh-pages.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to rebuild the documentation for, e.g. v2.12.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# One gh-pages deployment from this workflow at a time
+concurrency:
+  group: docs-release-backfill
+  cancel-in-progress: false
+
+env:
+  # See basic-tests.yml: run the PyCBC Live MPI example over shared memory
+  OMPI_MCA_pml: ob1
+  OMPI_MCA_btl: self,sm
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: check the tag name
+      env:
+        TAG: ${{ inputs.tag }}
+      run: |
+        if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::The tag must look like vX.Y.Z, got '${TAG}'"
+          exit 1
+        fi
+
+    - name: check out the release
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      with:
+        ref: refs/tags/${{ inputs.tag }}
+        # Full history and tags, so the version is taken from the tag
+        fetch-depth: 0
+
+    - name: check out the current version selector
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      with:
+        ref: ${{ github.sha }}
+        path: _current
+        sparse-checkout: docs/_templates
+
+    - name: add the version selector to the release documentation
+      run: |
+        mkdir -p docs/_templates
+        cp _current/docs/_templates/versions.html docs/_templates/
+        rm -rf _current
+
+    # Releases from v2.11.1 use pixi (configured in pyproject.toml); older
+    # releases use tox
+    - name: choose how to build the documentation
+      id: tool
+      run: |
+        if grep -q '^\[tool\.pixi' pyproject.toml 2>/dev/null; then
+          echo "tool=pixi" >> "$GITHUB_OUTPUT"
+        else
+          echo "tool=tox" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup Pixi
+      if: steps.tool.outputs.tool == 'pixi'
+      uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+      with:
+        pixi-version: latest
+        run-install: false
+
+    - name: Set up Python
+      if: steps.tool.outputs.tool == 'tox'
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+
+    - name: installing system packages for tox
+      if: steps.tool.outputs.tool == 'tox'
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install *fftw3* mpi intel-mkl* graphviz
+        pip install tox pip setuptools --upgrade
+
+    - name: Download LAL auxiliary data files
+      run: |
+        mkdir ~/lal_aux_data
+        pushd ~/lal_aux_data
+        curl --show-error --silent \
+          --remote-name https://zenodo.org/records/14999310/files/SEOBNRv4ROM_v2.0.hdf5 \
+          --remote-name https://zenodo.org/records/14999310/files/SEOBNRv4ROM_v3.0.hdf5
+        popd
+
+    - name: build the documentation
+      env:
+        TOOL: ${{ steps.tool.outputs.tool }}
+      run: |
+        export LAL_DATA_PATH=$HOME/lal_aux_data
+        if [ "${TOOL}" = "pixi" ]; then
+          pixi run -e docs test-docs
+        else
+          tox -e py-docs
+        fi
+
+    - name: store documentation page
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: documentation-page
+        path: _gh-pages
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    env:
+      DOCS_DIR: ${{ inputs.tag }}
+    steps:
+    - name: retrieve built documentation
+      uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
+      with:
+        name: documentation-page
+    - name: deploying to gh-pages
+      uses: JamesIves/github-pages-deploy-action@132898c54c57c7cc6b80eb3a89968de8fc283505 # v3.7.1
+      with:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        BRANCH: gh-pages
+        # Only the release's folder is replaced; other folders are kept
+        FOLDER: latest
+        TARGET_FOLDER: ${{ env.DOCS_DIR }}
+        CLEAN: true
+    - name: list documentation versions
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        # Same list as in basic-tests.yml: latest first, then releases
+        # newest first
+        mkdir _versions
+        { gh api "repos/${GITHUB_REPOSITORY}/contents/?ref=gh-pages" \
+            --jq '.[] | select(.type == "dir") | .name'; echo "${DOCS_DIR}"; } \
+          | grep -E '^(latest|v[0-9][0-9.]*)$' | sort -u > doc_dirs.txt
+        { grep -x latest doc_dirs.txt; grep -vx latest doc_dirs.txt | sort -rV; } \
+          | jq -R . | jq -s . > _versions/versions.json
+        cat _versions/versions.json
+    - name: deploying versions list to gh-pages
+      uses: JamesIves/github-pages-deploy-action@132898c54c57c7cc6b80eb3a89968de8fc283505 # v3.7.1
+      with:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        BRANCH: gh-pages
+        FOLDER: _versions
+        CLEAN: false
